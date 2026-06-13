@@ -348,6 +348,11 @@ def compute_avg_nll(target_y, pred_y, var):
     Returns:
     - avg_nll (torch.Tensor): Average Negative Log-Likelihood value.
     """
+    # Parse last time step from each sequence
+    target_y = target_y[:, -1, :]
+    pred_y = pred_y[:, -1, :]
+    var = var[:, -1, :]
+
     # Ensure that variances are positive (avoid numerical issues with zero/negative variances)
     epsilon = 1e-8  # Small value to prevent division by zero
     var = torch.maximum(var, torch.tensor(epsilon, device=var.device))  # Make sure variance is positive
@@ -458,7 +463,7 @@ def compute_marginal_conformal_quantiles(target_y, pred_y, var, alpha=0.95, batc
         # Extract the data for the current state (index 2 corresponds to states)
         target_state = target_y[:, -1, i]  # Shape: (batch_size,)
         pred_state = pred_y[:, -1, i]      # Shape: (batch_size,)
-        var_state = var[:, -1, i]          # Shape: (batch_size,) (the variance of state i)
+        var_state = var[:, -1, i]       # Shape: (batch_size,) (the variance of state i)
 
         # Compute Mahalanobis distance for each state
         batch_len = int(var_state.size(0) / batch_divide) if var_state.size(0) >= batch_divide else var_state.size(0)
@@ -676,9 +681,58 @@ def compute_residual_priors(input_unnorm, dt=0.034):
     return pred_states
 
 
+###   NP model training function   ###
+def train_np_model(model, replay_buffer, optimizer, loss_function, batch_size, enable_ode_prior=False):
+    # Setting the model to training mode
+    model.train()
+
+    # Randomly sample a batch of data from the replay buffer
+    batch = [replay_buffer[i] for i in torch.randint(0, len(replay_buffer), (batch_size,))]
+
+    # Separate the batch into low and high datasets
+    batch_low = torch.stack([item[0] for item in batch]).squeeze(1)  # Extract sample_low
+    batch_high = torch.stack([item[1] for item in batch]).squeeze(1)  # Extract sample_high
+
+    # Normalizing batch input tensor for the NP model    
+    norm_batch_low = minmax_norm(batch_low.clone())
+    norm_batch_high = minmax_norm(batch_high.clone())
+
+    # Defining LF context/target sets for the NP model
+    context_x = norm_batch_low[:,:1,:3].clone()
+    context_y = norm_batch_low[:,:1,3:].clone()
+    target_x = norm_batch_low[:,:,:3].clone()
+    target_y = norm_batch_high[:,:,3:].clone()
+
+    # Initializing query object for model
+    query = ((context_x, context_y), target_x)
+
+    # Predicting the next odometry state and capturing loss info
+    pred_states = compute_state_priors(batch_low, dt=target_x[0,-1,0].item())
+
+    # Predicting the next odometry state and capturing loss info
+    if enable_ode_prior:
+        log_p, kl, pred_y, var = model(query, pred_states=pred_states, target_y=target_y, is_testing=False)
+    else:
+        log_p, kl, pred_y, var = model(query, target_y=target_y, is_testing=False)
+
+    # Calculate the loss and providing recurrent performance feedback
+    loss = loss_function(log_p, kl)
+
+    # Backpropagate and optimize
+    optimizer.zero_grad()  # Clear gradients from previous step
+    loss.backward()  # Compute gradients
+    optimizer.step()  # Update the model weights
+
+    # Compute batch average absolute error (AAE)
+    pred_y, var, target_y = minmax_unnorm(pred_y, var, target_y)
+    RMSE, RMSE_std = compute_RMSE(target_y, pred_y)
+    NLL = compute_avg_nll(target_y, pred_y, var)
+
+    return model, loss, RMSE, RMSE_std, NLL
+
 
 ###   NP model training function   ###
-def train_np_model(model_low, model_res, replay_buffer, optimizer, loss_function, batch_size, model_low_target, enable_ode_prior=False):
+def train_mfnp_model(model_low, model_res, replay_buffer, optimizer, loss_function, batch_size, model_low_target):
     # Setting the model to training mode
     model_low.train()
     model_res.train()
@@ -704,9 +758,7 @@ def train_np_model(model_low, model_res, replay_buffer, optimizer, loss_function
     query_low = ((context_x, context_y_low), target_x)
 
     # Predicting the next odometry state and capturing loss info
-   # print(f'batch_low: {torch.isnan(batch_low).any()}, batch_high: {torch.isnan(batch_high).any()}')
     pred_states = compute_state_priors(batch_low, dt=target_x[0,-1,0].item())
-   # print(f'pred_states: {torch.isnan(pred_states).any()}')
     mu_low, sigma_low, log_p_low, kl_low, z_low = model_low(query_low, pred_states=pred_states, is_testing=False)
 
     # Constructing residual labels for the high fidelity NP model
@@ -742,8 +794,9 @@ def train_np_model(model_low, model_res, replay_buffer, optimizer, loss_function
     fused_mu, fused_var, target_y = minmax_unnorm(fused_mu, fused_var, target_y)
     q_marginal = compute_marginal_conformal_quantiles(target_y, fused_mu, fused_var, alpha=0.95)
     RMSE, RMSE_std = compute_RMSE(target_y, fused_mu)
-    NLL = compute_avg_nll(target_y[:,-1,:], fused_mu[:,-1,:], fused_var[:,-1,:])
+   # fused_var_diag = torch.diagonal(fused_var, dim1=2, dim2=3)
+    NLL = compute_avg_nll(target_y, fused_mu, fused_var)
     fused_var[:,-1,:] *= q_marginal.unsqueeze(0)
-    NLL_marginal = compute_avg_nll(target_y[:,-1,:], fused_mu[:,-1,:], fused_var[:,-1,:])
+    NLL_marginal = compute_avg_nll(target_y, fused_mu, fused_var)
 
     return model_low, model_res, loss, RMSE, RMSE_std, NLL, NLL_marginal, q_marginal

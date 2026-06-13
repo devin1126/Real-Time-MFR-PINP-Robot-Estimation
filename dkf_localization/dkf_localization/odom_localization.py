@@ -5,7 +5,7 @@ import math
 import numpy as np
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
-from geometry_msgs.msg import TwistWithCovarianceStamped
+from geometry_msgs.msg import TwistWithCovarianceStamped, PoseWithCovarianceStamped
 from sensor_msgs.msg import Imu
 from devbot_interfaces.msg import WheelVels
 from dkf_localization.dkf_model_structure import DeepKalmanFilter
@@ -32,11 +32,11 @@ class DKFOdometryEstimation(Node):
         self.nll_array = []
 
         # Load the model
-        self.declare_parameter('model_path', '')
+        self.declare_parameter('model_path', '/home/devin1126/dev_ws/src/dkf_localization/dkf_localization/dkf_model_final.pt')
         self.declare_parameter('learning_rate', 1e-3)
         self.declare_parameter('weight_decay', 5e-7)
         self.declare_parameter('dkf_odom_rate', 50)  # Frequency of the dkf odometry node
-        self.declare_parameter('load_samples_from_csvs', False)
+        self.declare_parameter('load_samples_from_csvs', True)
         self.declare_parameter('data_dir', '/home/devin1126/dev_ws/src/dynamic_data_collector/combined_data')
 
         model_path = self.get_parameter('model_path').value
@@ -75,11 +75,19 @@ class DKFOdometryEstimation(Node):
             10
         )
 
-        # Publisher for NP-predicted odometry data
-        self.np_odom_pub = self.create_publisher(
+        # Publisher for DKF-predicted odometry data
+        self.dkf_odom_pub = self.create_publisher(
             Odometry,
-            'np_odometry',
+            'dkf_odometry',
             20
+        )
+
+        # Subscribe to /initialpose to reset pose
+        self.initialpose_sub = self.create_subscription(
+            PoseWithCovarianceStamped,
+            'initialpose',
+            self.initialpose_callback,
+            10
         )
 
         # Timer to control the rate of the node
@@ -95,13 +103,17 @@ class DKFOdometryEstimation(Node):
 
         # Load pretrained model weights
         if len(model_path) > 0:
+            self.train_mode = False  # Set to True to enable training
             loaded_dict = torch.load(model_path)
-            self.model.load_state_dict(loaded_dict['model_state_dict'])
+            self.model.load_state_dict(loaded_dict)
             print(f'Loaded DKF model weights from {model_path}')
+        else:
+            self.train_mode = True  # Set to True to enable training
+            print('No pretrained model path provided, initializing DKF model with random weights.')
 
         # Initializing training/optimization parameters
-        self.declare_parameter('batch_size', 50)
-        self.declare_parameter('iters_before_optimize', 50)
+        self.declare_parameter('batch_size', 5000)
+        self.declare_parameter('iters_before_optimize', 5)
         self.batch_size = self.get_parameter('batch_size').value
         self.iters_before_optimize = self.get_parameter('iters_before_optimize').value
         self.loss_function = DKFLoss()
@@ -116,22 +128,22 @@ class DKFOdometryEstimation(Node):
         self.purge_threshold = 100000  # Number of oldest tensors to purge
 
         # Load samples from CSV files into the replay buffer
-        if load_samples:
+        if load_samples and self.train_mode:
             loaded_sample_low, loaded_sample_high = load_samples_from_csvs(
                 data_dir=data_dir,
                 time_step=1.0 / dkf_odom_rate,
                 max_files=None
             )
             for i in range(loaded_sample_low.shape[0]):
-                sample_low = loaded_sample_low[i].unsqueeze(0)   # (1,2,8)
-                sample_high = loaded_sample_high[i].unsqueeze(0) # (1,2,8)
+                sample_low = loaded_sample_low[i].unsqueeze(0)   # (1,13)
+                sample_high = loaded_sample_high[i].unsqueeze(0) # (1,13)
                 self.replay_buffer.append((sample_low, sample_high))
 
             print(f'sample_low shape: {loaded_sample_low.shape}, sample_high shape: {loaded_sample_high.shape}')
 
         # Initialize GPS data parameters
         self.curr_pose = None
-        self.pose_update_freq = 10  # Update pose from GPS every N iterations
+        self.pose_update_freq = 5  # Update pose from GPS every N iterations
         self.time_step = 1.0 / dkf_odom_rate  # Time step for integration (in seconds)
 
     def twist_listener_callback(self, msg):
@@ -169,6 +181,31 @@ class DKFOdometryEstimation(Node):
             self.prev_odom_high['thetadot'] = [msg.twist.twist.angular.z]
 
         self.ground_truth_msg = msg
+
+    def initialpose_callback(self, msg: PoseWithCovarianceStamped):
+        """
+        Handles RViz '2D Pose Estimate' updates.
+        Resets internal pose state of the NP odometry.
+        """
+        x = msg.pose.pose.position.x
+        y = msg.pose.pose.position.y
+
+        q = msg.pose.pose.orientation
+        quat = torch.tensor([q.x, q.y, q.z, q.w], dtype=torch.float32)
+
+        # Reset internal pose
+        self.curr_pose = torch.tensor([x, y], dtype=torch.float32)
+
+        # Reset orientation history
+        self.prev_odom_low['orientation'] = [quat[2].item(), quat[3].item()]
+        self.prev_odom_high['orientation'] = [quat[2].item(), quat[3].item()]
+
+        self.internal_counter = 0
+
+        self.get_logger().info(
+            f"[INITIALPOSE] Pose reset to x={x:.3f}, y={y:.3f}, yaw_quat=({quat[2]:.3f}, {quat[3]:.3f})"
+        )
+
 
     # Callback function to publish np odometry data at a fixed rate
     def odometry_publisher_callback(self):
@@ -222,11 +259,7 @@ class DKFOdometryEstimation(Node):
         batch_latent_transitions = minmax_norm(sample_high.clone())
 
         # Getting model predictions
-        z_pred, P_z, x_pred, R_x = self.model(batch_latent_transitions, batch_observed_transitions, is_testing=True)
-
-        #print(f'pred_states: {pred_states}')
-        #print(f'mu_low: {mu_low},\n mu_res: {mu_res}')
-        #print(f'fused_mu: {fused_mu},\nsample_high: {norm_sample_high}\n')
+        z_pred, P_z, _, _ = self.model(batch_latent_transitions, batch_observed_transitions, is_testing=True)
 
         # Updating current pose based on predicted velocities using RK4
         pred_velocity = torch.tensor([z_pred[0, 0].item(), z_pred[0, 1].item()])
@@ -235,7 +268,7 @@ class DKFOdometryEstimation(Node):
         self.curr_pose = runge_kutta_4(self.curr_pose, pred_velocity, pred_quat, self.time_step)
 
         # Training the model (only done after every 'self.batch_size' iterations to lower computation costs)
-        if self.internal_counter % self.iters_before_optimize == 0 and self.internal_counter > 0:
+        if self.internal_counter % self.iters_before_optimize == 0 and self.internal_counter > 0 and self.train_mode:
             self.training_steps += 1
             self.extra_counter += 1
             self.get_logger().info('Training model...')
@@ -272,7 +305,7 @@ class DKFOdometryEstimation(Node):
         pred_odom.twist.twist.linear.x = z_pred[0, 0].item()
         pred_odom.twist.twist.linear.y = 0.0 #z_pred[0, 1].item()
         pred_odom.twist.twist.angular.z = z_pred[0, 4].item()
-        self.np_odom_pub.publish(pred_odom)
+        self.dkf_odom_pub.publish(pred_odom)
 
         # Update previous LF/HF odometry states
         self.prev_odom_low['twist_x'] = odom_low['twist_x']
@@ -301,31 +334,35 @@ def main(args=None):
         rclpy.shutdown()
 
     except KeyboardInterrupt:
-        print("Keyboard interrupt received. Shutting down node.")
-        # Plot RMSE and NLL over time
-        plt.figure(figsize=(12, 5))
+        if node.train_mode:
+            print("Keyboard interrupt received. Shutting down node.")
+            # Plot RMSE and NLL over time
+            plt.figure(figsize=(12, 5))
 
-        plt.subplot(1, 2, 1)
-        plt.plot(node.rmse_array, '-ro')
-        plt.title('RMSE Convergence Dynamics')
-        plt.xlabel('Training Step')
-        plt.ylabel('RMSE')
+            plt.subplot(1, 2, 1)
+            plt.plot(node.rmse_array, '-ro')
+            plt.title('RMSE Convergence Dynamics')
+            plt.xlabel('Training Step')
+            plt.ylabel('RMSE')
 
-        plt.subplot(1, 2, 2)
-        plt.plot(node.nll_array, '-bo')
-        plt.title('NLL Convergence Dynamics')
-        plt.xlabel('Training Step')
-        plt.ylabel('NLL')
-        plt.legend()
+            plt.subplot(1, 2, 2)
+            plt.plot(node.nll_array, '-bo')
+            plt.title('NLL Convergence Dynamics')
+            plt.xlabel('Training Step')
+            plt.ylabel('NLL')
+            plt.legend()
 
-        plt.tight_layout()
-        plt.savefig('/home/devin1126/dev_ws/src/np_localization/np_localization/rmse_nll_plot.png')
-        print("Plot saved to rmse_nll_plot.png")
-        np.save('rmse_array.npy', np.array(node.rmse_array))
-        np.save('nll_array.npy', np.array(node.nll_array))
-        print("RMSE and NLL arrays saved as .npy files.")
+            plt.tight_layout()
+            plt.savefig('/home/devin1126/dev_ws/src/dkf_localization/dkf_localization/dkf_rmse_nll_plot.png')
+            print("Plot saved to dkf_rmse_nll_plot.png")
+            np.save('/home/devin1126/dev_ws/src/dkf_localization/dkf_localization/dkf_rmse_array.npy', np.array(node.rmse_array))
+            np.save('/home/devin1126/dev_ws/src/dkf_localization/dkf_localization/dkf_nll_array.npy', np.array(node.nll_array))
+            print("RMSE and NLL arrays saved as .npy files.")
 
-
+            torch.save(node.model.state_dict(), '/home/devin1126/dev_ws/src/dkf_localization/dkf_localization/dkf_model_final.pt')
+            print("DKF model weights saved to dkf_model_final.pt")
+        else:
+            print("Keyboard interrupt received. Shutting down node.")
 
 if __name__ == '__main__':
     main()

@@ -20,7 +20,8 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'odom_localization = np_localization.odom_localization:main',
+            'odom_localization_mfr_pinp = np_localization.odom_localization_mfr_pinp:main',
+            'odom_localization_pinp = np_localization.odom_localization_pinp:main'
         ]
     },
 )

@@ -178,6 +178,17 @@ def load_samples_from_csvs(data_dir: str, time_step: float, max_files: int | Non
     samples_low_t = torch.stack(samples_low, dim=0)   # (N,2,8)
     samples_high_t = torch.stack(samples_high, dim=0) # (N,2,8)
 
+    # Converting tensors to be compatible with DKF model input (N, 13)
+    prev_states_low = samples_low_t[:,0,3:]
+    curr_states_low = samples_low_t[:,1,3:]
+    prev_states_high = samples_high_t[:,0,3:]
+    curr_states_high = samples_high_t[:,1,3:]
+    sampling_rates = samples_low_t[:,1,0:1]  # (N,1)
+    additional_inputs = samples_low_t[:,0,1:3]  # (N,2) left and right wheel velocities
+
+    samples_low_t = torch.cat([prev_states_low, sampling_rates, additional_inputs, curr_states_low], dim=1)     # (N,13)
+    samples_high_t = torch.cat([prev_states_high, sampling_rates, additional_inputs, curr_states_high], dim=1)  # (N,13)
+
     return samples_low_t, samples_high_t
 
 ###   Minmax normalization function   ###
@@ -246,27 +257,32 @@ def minmax_unnorm(pred_state_vecs, Pz, true_state_vecs=torch.tensor([])):
 
 ###   DKF Loss function   ###
 class DKFLoss(nn.Module):
-    def __init__(self, alpha=1.0, beta=1.0, gamma=5e-3):
+    def __init__(self, alpha=1.0, beta=1.0, gamma=0.0):
         super(DKFLoss, self).__init__()
-        self.alpha = alpha  # Weight for reconstruction loss
-        self.beta = beta    # Weight for measurement prediction loss
-        self.gamma = gamma  # Weight for residual loss
+        self.alpha = alpha  # Weight for measurement NLL
+        self.beta = beta    # Weight for latent NLL
+        self.gamma = gamma  # Optional residual penalty or regularizer
 
-    def forward(self, z_pred, z_true, x_pred, x_true):
+    def forward(self, dist_z, z_true, dist_x, x_true):
+        """
+        dist_z: MultivariateNormal predicted latent distribution
+        z_true: ground-truth latent state   [B, latent_dim]
+        dist_x: MultivariateNormal predicted measurement distribution
+        x_true: ground-truth measurements    [B, obs_dim]
+        """
 
-        # Observed state prediction loss (MSE)
-        measure_loss = F.mse_loss(x_pred, x_true)
+        # Negative log likelihoods
+        latent_nll = -dist_z.log_prob(z_true)        # [B]
+        measure_nll = -dist_x.log_prob(x_true)       # [B]
 
-        # Latent state prediction loss (MSE)
-        latent_loss = F.mse_loss(z_pred, z_true)
+        # Mean over batch
+        latent_nll = latent_nll.mean()
+        measure_nll = measure_nll.mean()
 
-        # Mahalanobis distance computations for state covariances
-        #mal_dists = batch_mahalanobis_distance(R_x, P_z, x_true, z_true)
-        
-        # Total loss
-        total_loss = self.alpha * measure_loss + self.beta * latent_loss #+ self.gamma * residual_loss
+        loss = self.alpha * measure_nll + self.beta * latent_nll
 
-        return total_loss
+        return loss
+
         
   
 
@@ -303,8 +319,8 @@ def compute_RMSE(true_state_vecs, pred_state_vecs):
     Compute the batch-averaged sum of RMSEs for each state at the final time step.
     
     Args:
-        true_state_vecs (torch.Tensor): Shape (batch_size, time_steps, state_dim)
-        pred_state_vecs (torch.Tensor): Shape (batch_size, time_steps, state_dim)
+        true_state_vecs (torch.Tensor): Shape (batch_size, state_dim)
+        pred_state_vecs (torch.Tensor): Shape (batch_size, state_dim)
     
     Returns:
         float: Scalar RMSE value averaged over the batch.
@@ -346,7 +362,7 @@ def compute_avg_nll(target_y, pred_y, Pz):
     var = torch.maximum(var, torch.tensor(epsilon, device=var.device))  # Make sure variance is positive
 
     # Calculate the NLL for each state in the batch
-    nll_per_state = 0.5 * torch.log(2 * torch.pi * var) + 0.5 * ((target_y - pred_y) ** 2) / var
+    nll_per_state = 0.5 * torch.log(2 * torch.pi * var) + 0.5 * ((target_y - pred_y) ** 2) / (var + 1e-6)
 
     # Compute the average NLL over all samples and states
     avg_nll = torch.mean(nll_per_state)
@@ -637,12 +653,12 @@ def train_dkf_model(model, replay_buffer, optimizer, loss_function, batch_size=i
     dt_array = norm_batch_low[:,5:6]
     uu_array = norm_batch_low[:,6:8]
     batch_latent_transitions = torch.cat([prev_z_states, dt_array, uu_array, next_z_states], dim=1)
-    batch_observed_transitions = torch.cat([prev_x_states, dt_array, uu_array, pred_states], dim=1)
+    batch_observed_transitions = torch.cat([prev_x_states, dt_array, uu_array, next_z_states], dim=1)
 
     # forward + loss computation
-    z_pred, P_z, x_pred, R_x = model(batch_latent_transitions, batch_observed_transitions)
-    loss = loss_function(z_pred, next_z_states, x_pred, next_x_states)
-
+    z_pred, P_z, _, _, dists = model(batch_latent_transitions, batch_observed_transitions)
+    loss = loss_function(dists['dist_z_prior'], next_z_states, dists['dist_x_pred'], next_x_states)
+    
     # Backpropagate and optimize
     optimizer.zero_grad()  # Clear gradients from previous step
     loss.backward()  # Compute gradients

@@ -5,11 +5,11 @@ from torch.distributions import MultivariateNormal
 from math import sqrt
 
 
+# =======================
+# Combine latent predictions (unchanged)
+# =======================
 def combine_latent_predictions(mu_predicted, cov_predicted, mu_q_phi, cov_q_phi):
-    # z_predicted: Predicted distribution from transition model, e.g., Gaussian parameters (mean, covariance)
-    # q_phi_z_next: Posterior distribution from recognition network, e.g., Gaussian parameters (mean, covariance)
-
-    # Perform Bayesian update to combine latent predictions
+    # Gaussian fusion of two latent distributions
     z_mean = (
         (cov_predicted @ torch.linalg.inv(cov_predicted + cov_q_phi))
         @ mu_q_phi.unsqueeze(-1)
@@ -19,7 +19,7 @@ def combine_latent_predictions(mu_predicted, cov_predicted, mu_q_phi, cov_q_phi)
 
     P_z = cov_predicted @ torch.linalg.inv(cov_predicted + cov_q_phi)
 
-    # Additional preprocessing needed for covariance to be p.s.d and symmetric
+    # PSD + symmetry fix
     scale_term = 1.1 * torch.ones([P_z.shape[0], 6], device=P_z.device)
     P_z = 0.5 * (P_z + P_z.transpose(-2, -1))
     min_eigen = torch.min(torch.linalg.eigvals(P_z).to(torch.float32))
@@ -30,7 +30,7 @@ def combine_latent_predictions(mu_predicted, cov_predicted, mu_q_phi, cov_q_phi)
 
 
 # =======================
-# Covariance Conversion (still used for P_pred and R_pred)
+# Covariance Conversion (safety projection)
 # =======================
 def convert2cov(mat, state_dim=5, scale_val=2.0):
     scale_term = scale_val * torch.ones([mat.shape[0], state_dim], device=mat.device)
@@ -42,108 +42,49 @@ def convert2cov(mat, state_dim=5, scale_val=2.0):
 
 
 # =======================
-# Residual Self-Attention Block
+# Gated Residual Encoder (replaces self-attention encoder)
 # =======================
-class FeatureSelfAttention(nn.Module):
+class GatedResidualEncoder(nn.Module):
     """
-    Self-attention over feature dimension.
-    Input:  x in R^{B, F, D}
-    Output: same shape, but each feature attends to all others.
+    Simpler, more stable encoder:
+    - Input: [B, input_dim]
+    - Output: [B, hidden_dim]
+    Uses gated residual MLP blocks to improve generalization.
     """
-    def __init__(self, feature_dim, num_heads=4, dropout=0.1):
+
+    def __init__(self, input_dim, hidden_dim=128, num_layers=3, dropout=0.1):
         super().__init__()
-        self.attn = nn.MultiheadAttention(
-            embed_dim=feature_dim,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
-        )
+        self.input_proj = nn.Linear(input_dim, hidden_dim)
 
-    def forward(self, x):
-        # x: [B, F, D]
-        out, _ = self.attn(x, x, x)
-        return out
+        self.layers = nn.ModuleList()
+        self.gates = nn.ModuleList()
+        self.norms = nn.ModuleList()
 
-
-class ResidualSelfAttentionEncoder(nn.Module):
-    """
-    Drop-in replacement for TransformerBlock:
-    - Treats input_dim as "sequence length" (features)
-    - Projects scalar features to feature_dim
-    - Applies feature-wise self-attention + LayerNorm
-    - Flattens and passes through residual MLP stack
-    - Outputs [B, hidden_dim]
-    """
-    def __init__(
-        self,
-        input_dim,
-        hidden_dim=128,
-        feature_dim=64,
-        num_layers=2,
-        num_heads=4,
-        dropout=0.1,
-        residual_scale=0.1,
-    ):
-        super().__init__()
-        self.input_dim = input_dim
-        self.feature_dim = feature_dim
-        self.hidden_dim = hidden_dim
-        self.residual_scale = residual_scale
-
-        # Project each scalar feature -> feature_dim
-        self.input_proj = nn.Linear(1, feature_dim)
-
-        # Self-attention over features
-        self.attention = FeatureSelfAttention(feature_dim, num_heads=num_heads, dropout=dropout)
-        self.attn_norm = nn.LayerNorm(feature_dim)
-
-        # Flatten feature embeddings -> hidden_dim
-        self.flatten_proj = nn.Linear(input_dim * feature_dim, hidden_dim)
-
-        # Residual MLP stack
-        self.mlp_layers = nn.ModuleList(
-            [
+        for _ in range(num_layers):
+            self.layers.append(
                 nn.Sequential(
-                    nn.LayerNorm(hidden_dim),
                     nn.Linear(hidden_dim, hidden_dim),
-                    nn.GELU(),
+                    nn.SiLU(),          # smoother than ReLU
                     nn.Dropout(dropout),
                 )
-                for _ in range(num_layers)
-            ]
-        )
+            )
+            self.gates.append(nn.Linear(hidden_dim, hidden_dim))
+            self.norms.append(nn.LayerNorm(hidden_dim))
 
     def forward(self, x):
-        """
-        x: [B, input_dim]
-        returns: [B, hidden_dim]
-        """
-        B = x.size(0)
+        # x: [B, input_dim]
+        h = self.input_proj(x)  # [B, hidden_dim]
 
-        # [B, F] -> [B, F, 1]
-        x = x.unsqueeze(-1)
-        # [B, F, 1] -> [B, F, feature_dim]
-        x = self.input_proj(x)
+        for layer, gate, norm in zip(self.layers, self.gates, self.norms):
+            transformed = layer(h)                # [B, hidden_dim]
+            gate_val = torch.sigmoid(gate(h))     # [B, hidden_dim]
+            h = norm(h + gate_val * transformed)  # gated residual
 
-        # Attention over features
-        x = self.attention(x)
-        x = self.attn_norm(x)
-
-        # Flatten
-        x = x.reshape(B, -1)  # [B, F * feature_dim]
-        x = self.flatten_proj(x)  # [B, hidden_dim]
-
-        # Residual MLP
-        for layer in self.mlp_layers:
-            residual = x
-            x = layer(x)
-            x = x + self.residual_scale * residual
-
-        return x
+        return h  # [B, hidden_dim]
 
 
 # =======================
-# DKF Component Modules
+# DKF Component Modules (Q, R, transition, measurement)
 # =======================
 class ProcessNoiseNet(nn.Module):
     """
@@ -155,41 +96,33 @@ class ProcessNoiseNet(nn.Module):
                  rank=1):
         super().__init__()
         input_dim = latent_size + control_size + 1
-        self.encoder = ResidualSelfAttentionEncoder(
+        # feature_dim & num_heads kept only for signature compatibility
+        self.encoder = GatedResidualEncoder(
             input_dim=input_dim,
             hidden_dim=hidden_size,
-            feature_dim=feature_dim,
             num_layers=num_layers,
-            num_heads=num_heads,
             dropout=dropout,
         )
         self.latent_size = latent_size
         self.rank = rank
-
-        # Output: diag (latent_size) + low-rank vec (latent_size * rank)
         self.fc_out = nn.Linear(hidden_size, latent_size + latent_size * rank)
 
     def forward(self, z_prev, u, dt):
         x = torch.cat((z_prev, u, dt), dim=1)  # [B, latent+control+1]
-        x = self.encoder(x)
+        h = self.encoder(x)
+        out = self.fc_out(h)                  # [B, d + d*r]
 
-        out = self.fc_out(x)  # [B, latent_size + latent_size*rank]
         B = out.size(0)
         d = self.latent_size
 
         diag_raw = out[:, :d]
-        low_rank_raw = out[:, d:]  # [B, d * rank]
+        low_rank_raw = out[:, d:]            # [B, d*r]
 
-        # Ensure positive diagonal
         sigma_diag = F.softplus(diag_raw) + 1e-4  # [B, d]
+        U = low_rank_raw.view(B, d, self.rank)    # [B, d, r]
 
-        # Low-rank factor U
-        U = low_rank_raw.view(B, d, self.rank)  # [B, d, r]
-
-        # Q_k = diag(sigma_diag) + U U^T
         Q_k = torch.diag_embed(sigma_diag) + torch.matmul(U, U.transpose(-1, -2))
-
-        return Q_k
+        return Q_k                             # [B, d, d]
 
 
 class MeasurementNoiseNet(nn.Module):
@@ -202,96 +135,100 @@ class MeasurementNoiseNet(nn.Module):
                  rank=1):
         super().__init__()
         input_dim = latent_size
-        self.encoder = ResidualSelfAttentionEncoder(
+        self.encoder = GatedResidualEncoder(
             input_dim=input_dim,
             hidden_dim=hidden_size,
-            feature_dim=feature_dim,
             num_layers=num_layers,
-            num_heads=num_heads,
             dropout=dropout,
         )
         self.observed_size = observed_size
         self.rank = rank
-
-        # Output: diag (obs_size) + low-rank vec (obs_size * rank)
         self.fc_out = nn.Linear(hidden_size, observed_size + observed_size * rank)
 
     def forward(self, z_next):
-        x = self.encoder(z_next)
-        out = self.fc_out(x)  # [B, obs + obs*rank]
+        h = self.encoder(z_next)
+        out = self.fc_out(h)                 # [B, m + m*r]
+
         B = out.size(0)
         d = self.observed_size
 
         diag_raw = out[:, :d]
-        low_rank_raw = out[:, d:]  # [B, d * rank]
+        low_rank_raw = out[:, d:]           # [B, d*r]
 
-        sigma_diag = F.softplus(diag_raw) + 1e-4  # [B, d]
-        U = low_rank_raw.view(B, d, self.rank)    # [B, d, r]
+        sigma_diag = F.softplus(diag_raw) + 1e-4
+        U = low_rank_raw.view(B, d, self.rank)
 
         R_k = torch.diag_embed(sigma_diag) + torch.matmul(U, U.transpose(-1, -2))
-
-        return R_k
+        return R_k                           # [B, m, m]
 
 
 class DirectTransitionNet(nn.Module):
+    """
+    Transition model:
+      p(z_{k+1} | z_k, u_k, dt) = N(z_pred, P_pred)
+    Uses Q_k as base process covariance plus learned diagonal inflation.
+    """
     def __init__(self, latent_size, control_size, hidden_size,
                  feature_dim=64, num_layers=2, num_heads=4, dropout=0.1):
         super().__init__()
         input_dim = latent_size + control_size + 1
-        self.encoder = ResidualSelfAttentionEncoder(
+        self.encoder = GatedResidualEncoder(
             input_dim=input_dim,
             hidden_dim=hidden_size,
-            feature_dim=feature_dim,
             num_layers=num_layers,
-            num_heads=num_heads,
             dropout=dropout,
         )
         self.fc_out = nn.Linear(hidden_size, 2 * latent_size)
         self.latent_size = latent_size
 
     def forward(self, prev_z, u, dt, Q_k):
-        x = torch.cat((prev_z, u, dt), dim=1)
-        x = self.encoder(x)
-        output = self.fc_out(x)
-        z_pred = output[:, :self.latent_size]
-        log_sigma = output[:, self.latent_size:]
-        P_pred = 0.9 * F.softplus(torch.diag_embed(log_sigma) + Q_k) + 0.1
-        return MultivariateNormal(
-            loc=z_pred,
-            covariance_matrix=convert2cov(P_pred, state_dim=self.latent_size),
-        )
+        x = torch.cat((prev_z, u, dt), dim=1)   # [B, d+control+1]
+        h = self.encoder(x)
+        out = self.fc_out(h)
+
+        z_pred = out[:, :self.latent_size]      # mean
+        log_sigma = out[:, self.latent_size:]   # extra diag noise
+
+        diag_extra = torch.diag_embed(F.softplus(log_sigma) + 1e-4)
+        P_pred = Q_k + diag_extra               # base Q + extra diag
+
+        return MultivariateNormal(loc=z_pred, covariance_matrix=P_pred)
 
 
 class DirectMeasurementNet(nn.Module):
+    """
+    Measurement model:
+      p(x_k | z_k) = N(x_pred, R_pred)
+    Uses R_k as base measurement covariance plus learned diagonal inflation.
+    """
     def __init__(self, latent_size, hidden_size, observed_size,
                  feature_dim=64, num_layers=2, num_heads=4, dropout=0.1):
         super().__init__()
         input_dim = latent_size
-        self.encoder = ResidualSelfAttentionEncoder(
+        self.encoder = GatedResidualEncoder(
             input_dim=input_dim,
             hidden_dim=hidden_size,
-            feature_dim=feature_dim,
             num_layers=num_layers,
-            num_heads=num_heads,
             dropout=dropout,
         )
         self.fc_out = nn.Linear(hidden_size, 2 * observed_size)
         self.observed_size = observed_size
 
     def forward(self, z_k, R_k):
-        x = self.encoder(z_k)
-        output = self.fc_out(x)
-        x_pred = output[:, :self.observed_size]
-        log_sigma = output[:, self.observed_size:]
-        R_pred = 0.9 * F.softplus(torch.diag_embed(log_sigma) + R_k) + 0.1
-        return MultivariateNormal(
-            loc=x_pred,
-            covariance_matrix=convert2cov(R_pred, state_dim=self.observed_size),
-        )
+        h = self.encoder(z_k)
+        out = self.fc_out(h)
+
+        x_pred = out[:, :self.observed_size]    # mean
+        log_sigma = out[:, self.observed_size:]
+
+        diag_extra = torch.diag_embed(F.softplus(log_sigma) + 1e-4)
+        R_pred = R_k + diag_extra               # base R + extra diag
+
+        return MultivariateNormal(loc=x_pred, covariance_matrix=R_pred)
 
 
 # =======================
-# Deep Kalman Filter
+# Deep Kalman Filter (with more standard EKF update)
 # =======================
 class DeepKalmanFilter(nn.Module):
     def __init__(
@@ -309,6 +246,10 @@ class DeepKalmanFilter(nn.Module):
         rank_R=1,
     ):
         super().__init__()
+        self.latent_size = latent_size
+        self.observed_size = observed_size
+        self.batch_size = batch_size
+
         self.transition_net = DirectTransitionNet(
             latent_size, control_size, hidden_size,
             feature_dim=feature_dim, num_layers=num_layers,
@@ -331,62 +272,138 @@ class DeepKalmanFilter(nn.Module):
             num_heads=num_heads, dropout=dropout,
             rank=rank_R,
         )
-        self.latent_size = latent_size
-        self.batch_size = batch_size
-        print("DeepKalmanFilter with residual self-attention + low-rank Q/R initialized")
 
+        print("DeepKalmanFilter with gated residual encoders + low-rank Q/R initialized")
+
+    def _finite_difference_jacobian(self, z, R_k, eps=1e-4):
+        """
+        Numerically compute Jacobian C_k = ∂h/∂z using finite differences.
+        Works with no_grad=True and no gradient tracking.
+        """
+        B, latent = z.shape
+        _, obs = R_k.shape[:2]
+
+        C = torch.zeros(B, obs, latent, device=z.device, dtype=z.dtype)
+
+        # Base prediction
+        dist_x = self.measurement_net(z, R_k)
+        x_base = dist_x.loc  # [B, obs]
+
+        for j in range(latent):
+            z_pert = z.clone()
+            z_pert[:, j] += eps
+
+            x_pert = self.measurement_net(z_pert, R_k).loc  # [B, obs]
+
+            # finite difference column j
+            C[:, :, j] = (x_pert - x_base) / eps
+
+        return C, x_base, dist_x.covariance_matrix
+
+
+    # -------- Proper Jacobian: C_k of shape [B, obs_size, latent_size] --------
     def jacobian_observation_model(self, z, R_k, no_grad=False):
+        """
+        Computes Jacobian ∂h/∂z for measurement model h(z).
+        Uses autograd during training and finite-difference during testing.
+        """
+
+        if no_grad:
+            # Safe numerical Jacobian for inference (z may not require gradients)
+            return self._finite_difference_jacobian(z, R_k)
+
+        # -------- Autograd Jacobian (training only) --------
         dist_x_next = self.measurement_net(z, R_k)
         x_pred = dist_x_next.loc
-        grad_dims = torch.ones_like(x_pred)
-        if no_grad:
-            with torch.no_grad():
-                jacobian = torch.autograd.grad(
-                    outputs=x_pred,
-                    inputs=z,
-                    grad_outputs=grad_dims,
-                    retain_graph=True,
-                )[0]
-        else:
-            jacobian = torch.autograd.grad(
+        B, obs_size = x_pred.shape
+        latent_size = z.shape[1]
+
+        C = torch.zeros(B, obs_size, latent_size, device=z.device)
+
+        # Ensure gradients enabled
+        if not z.requires_grad:
+            z = z.clone().detach().requires_grad_(True)
+
+        for i in range(obs_size):
+            grad_outputs = torch.zeros_like(x_pred)
+            grad_outputs[:, i] = 1.0
+
+            grads = torch.autograd.grad(
                 outputs=x_pred,
                 inputs=z,
-                grad_outputs=grad_dims,
+                grad_outputs=grad_outputs,
                 retain_graph=True,
-                )[0]
-        return jacobian
+                allow_unused=False,
+            )[0]
+
+            C[:, i, :] = grads
+
+        return C, x_pred, dist_x_next.covariance_matrix
+
 
     def forward(self, latent_transitions, observed_transitions, is_testing=False):
-        # Expect latent_transitions: [..., >=8], observed_transitions: [..., >=?]
-        z_prev = latent_transitions[:, :5]
-        x_next = observed_transitions[:, 8:]
-        uu = latent_transitions[:, 6:8]
-        dt = latent_transitions[:, 5:6]
+        """
+        latent_transitions: [B, >=8]
+        observed_transitions: [B, >=13], x_next is taken from [:, 8:].
+        """
+        # State slices
+        z_prev = latent_transitions[:, :self.latent_size]      # [B, 5]
+        uu = latent_transitions[:, 6:8]                        # [B, 2]
+        dt = latent_transitions[:, 5:6]                        # [B, 1]
+        x_next = observed_transitions[:, 8:]                   # [B, 5]
 
-        # Prediction step
-        Q_k = self.compute_Q_k(z_prev, uu, dt)
-        next_z_prior = self.transition_net(z_prev, uu, dt, Q_k)
-        z_pred = next_z_prior.loc
-        P_z = next_z_prior.covariance_matrix
+        # -------- Prediction step --------
+        Q_k = self.compute_Q_k(z_prev, uu, dt)                 # [B, 5,5]
+        dist_z_prior = self.transition_net(z_prev, uu, dt, Q_k)
+        z_prior = dist_z_prior.loc                             # [B,5]
+        P_z = dist_z_prior.covariance_matrix                   # [B,5,5]
 
-        # Measurement prediction
-        R_k = self.compute_R_k(z_pred)
-        dist_x_pred = self.measurement_net(z_pred, R_k)
-        x_pred = dist_x_pred.loc
-        R_x = dist_x_pred.covariance_matrix
+        # Measurement noise based on z_prior
+        R_k = self.compute_R_k(z_prior)                        # [B,5,5]
 
-        # Linearization (Jacobian)
+        # -------- Measurement prediction + Jacobian --------
         if is_testing:
-            C_k = torch.diag_embed(self.jacobian_observation_model(z_pred, R_k, no_grad=True))
+            # no_grad=True -> we won't backprop through Jacobian
+            with torch.no_grad():
+                C_k, x_pred, R_x = self.jacobian_observation_model(z_prior, R_k, no_grad=True)
         else:
-            C_k = torch.diag_embed(self.jacobian_observation_model(z_pred, R_k))
+            C_k, x_pred, R_x = self.jacobian_observation_model(z_prior, R_k, no_grad=False)
 
-        # Kalman update
-        innovation = x_next - x_pred
-        S = torch.matmul(R_x, R_x.transpose(-2, -1)) + R_k
-        K = torch.matmul(P_z, torch.matmul(C_k, torch.inverse(S)))
-        z_correct = torch.matmul(K, innovation.unsqueeze(-1)).squeeze(-1)
-        z_next = z_pred + z_correct
-        P_z = P_z - torch.matmul(K, torch.matmul(C_k, P_z))
+        # C_k: [B, obs, latent]
+        # x_pred: [B, obs]
+        # R_x: covariance from measurement_net (we keep it for logging; not used in KF equations)
 
-        return z_next, P_z, x_pred, R_x
+        # -------- EKF-style Kalman update --------
+        innovation = x_next - x_pred                           # [B, obs]
+
+        # S = C P C^T + R_k
+        # C_k: [B, obs, latent], P_z: [B, latent, latent]
+        CP = torch.matmul(C_k, P_z)                            # [B, obs, latent]
+        CPCt = torch.matmul(CP, C_k.transpose(-1, -2))         # [B, obs, obs]
+        S = CPCt + R_k                                         # [B, obs, obs]
+
+        S_inv = torch.inverse(S)                               # [B, obs, obs]
+
+        # K = P_z C^T S^{-1}
+        Ct = C_k.transpose(-1, -2)                             # [B, latent, obs]
+        PCt = torch.matmul(P_z, Ct)                            # [B, latent, obs]
+        K = torch.matmul(PCt, S_inv)                           # [B, latent, obs]
+
+        # State update
+        z_correct = torch.matmul(K, innovation.unsqueeze(-1)).squeeze(-1)  # [B, latent]
+        z_post = z_prior + z_correct                           # [B, latent]
+
+        # Covariance update: P = (I - K C) P
+        I = torch.eye(self.latent_size, device=P_z.device).unsqueeze(0)    # [1,d,d]
+        IKC = I - torch.matmul(K, C_k)                         # [B, d,d]
+        P_post = torch.matmul(IKC, P_z)                        # [B, d,d]
+
+        if not is_testing:
+            dists = {
+                'dist_z_prior': dist_z_prior,
+                # we reuse measurement_net output inside jacobian; just store for potential losses
+                'dist_x_pred': MultivariateNormal(loc=x_pred, covariance_matrix=R_x),
+            }
+            return z_post, P_post, x_pred, R_x, dists
+
+        return z_post, P_post, x_pred, R_x
